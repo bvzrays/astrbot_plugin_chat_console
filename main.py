@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import sqlite3
 import time
 import uuid
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
@@ -109,7 +111,7 @@ def _ensure_database() -> None:
             row["name"]
             for row in connection.execute("PRAGMA table_info(messages)").fetchall()
         }
-        for column in ("group_name", "group_avatar"):
+        for column in ("group_name", "group_avatar", "sender_protection"):
             if column not in existing_columns:
                 connection.execute(
                     f"ALTER TABLE messages ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
@@ -121,6 +123,13 @@ def _is_group_record(record: dict[str, Any]) -> bool:
     return "GROUPMESSAGE" in message_type
 
 
+def _is_private_record(record: dict[str, Any]) -> bool:
+    return (
+        _text(record.get("message_type")).split(".")[-1].replace("_", "").lower()
+        == "friendmessage"
+    )
+
+
 def _group_bucket_key(adapter_id: str, group_id: str) -> str:
     return f"{adapter_id}::group::{group_id}"
 
@@ -129,7 +138,9 @@ def _conversation_key(record: dict[str, Any], merge_sessions: bool) -> str:
     adapter_id = _text(record.get("platform_id"))
     group_id = _text(record.get("group_id"))
     session_id = _text(record.get("session_id"))
-    if merge_sessions and group_id:
+    if _is_private_record(record):
+        return f"{adapter_id}::private::{session_id}"
+    if merge_sessions and group_id and _is_group_record(record):
         return _group_bucket_key(adapter_id, group_id)
     return f"{adapter_id}::{session_id}"
 
@@ -170,6 +181,29 @@ def _write_plugin_state(key: str, value: Any) -> None:
         )
 
 
+def _private_reserve(limit: int) -> int:
+    return limit // 10
+
+
+def _trim_history(connection: sqlite3.Connection, limit: int) -> None:
+    """Keep recent private messages within (not in addition to) the total cap."""
+    overflow = connection.execute("SELECT count(*) FROM messages").fetchone()[0] - limit
+    if overflow <= 0:
+        return
+    connection.execute(
+        """
+        DELETE FROM messages WHERE sequence IN (
+          SELECT sequence FROM messages WHERE sequence NOT IN (
+            SELECT sequence FROM messages
+            WHERE lower(replace(message_type, '_', '')) IN ('friendmessage', 'messagetype.friendmessage')
+            ORDER BY sequence DESC LIMIT ?
+          ) ORDER BY sequence LIMIT ?
+        )
+        """,
+        (_private_reserve(limit), overflow),
+    )
+
+
 def _write_database_records(
     records: list[dict[str, Any]], max_messages: int = MAX_MESSAGES
 ) -> None:
@@ -199,6 +233,7 @@ def _write_database_records(
             _http_url(record.get("group_avatar")),
             json.dumps(record.get("chain", []), ensure_ascii=False),
             int(bool(record.get("is_mention", False))),
+            _text(record.get("sender_protection")),
         )
         for record in records
         if _text(record.get("id"))
@@ -211,21 +246,19 @@ def _write_database_records(
             INSERT OR IGNORE INTO messages (
                 id, created_at, platform_id, platform_name, umo, session_id,
                 message_type, group_id, role, sender_id, sender_name, avatar,
-                group_name, group_avatar, chain_json, is_mention
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                group_name, group_avatar, chain_json, is_mention, sender_protection
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             values,
         )
-        connection.execute(
-            """
-            DELETE FROM messages
-            WHERE id IN (
-                SELECT id FROM messages
-                ORDER BY sequence DESC
-                LIMIT -1 OFFSET ?
-            )
-            """,
-            (max_messages,),
+        _trim_history(connection, max_messages)
+
+
+def _delete_private_records(adapter_id: str, session_id: str, ids: set[str]) -> None:
+    with closing(_connect_database()) as connection, connection:
+        connection.executemany(
+            "DELETE FROM messages WHERE platform_id=? AND session_id=? AND id=?",
+            ((adapter_id, session_id, mid) for mid in ids),
         )
 
 
@@ -293,6 +326,62 @@ def _raw_sender(message_obj: Any) -> Any:
     return getattr(raw, "author", None) or getattr(message_obj, "sender", None)
 
 
+def _cached_image(value):
+    raw = _text(value)
+    if raw.startswith("file:///"):
+        raw = unquote(raw[7:])
+    if not raw.startswith("/") or len(raw) > 4096:
+        return None
+    try:
+        path = Path(raw).resolve()
+        if any(
+            path.is_relative_to(root.resolve())
+            for root in (
+                DATA_DIR / "uploads",
+                Path(get_astrbot_temp_path()),
+                DATA_DIR.parent.parent / "attachments",
+            )
+        ):
+            if path.is_file() and path.stat().st_size <= 15 * 1024**2:
+                return path
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _image_type(raw: bytes) -> str:
+    for signature, kind in (
+        (b"\x89PNG\r\n\x1a\n", "png"),
+        (b"\xff\xd8\xff", "jpeg"),
+        (b"GIF8", "gif"),
+        (b"RIFF", "webp"),
+        (b"BM", "bmp"),
+    ):
+        if raw.startswith(signature) and (kind != "webp" or raw[8:12] == b"WEBP"):
+            return kind
+    return ""
+
+
+def _save_image(data):
+    if len(data) > 20 * 1024**2:
+        raise ValueError("image too large")
+    raw = base64.b64decode(data, validate=True)
+    if not _image_type(raw):
+        raise ValueError("unsupported image format")
+    folder = DATA_DIR / "uploads"
+    folder.mkdir(exist_ok=True, parents=True)
+    path = folder / (uuid.uuid4().hex + ".img")
+    path.write_bytes(raw)
+    size = 0
+    for old in sorted(
+        folder.glob("*.img"), key=lambda f: f.stat().st_mtime, reverse=True
+    ):
+        size += old.stat().st_size
+        if size > 256 * 1024**2 and re.fullmatch("[a-f0-9]{32}\\.img", old.name):
+            old.unlink(missing_ok=True)
+    return str(path)
+
+
 def _component_to_dict(component: Any) -> dict[str, Any]:
     if isinstance(component, Plain):
         return {"type": "text", "text": _text(getattr(component, "text", ""))}
@@ -314,12 +403,20 @@ def _component_to_dict(component: Any) -> dict[str, Any]:
             ],
         }
     if isinstance(component, Image):
-        return {
+        values = [_text(getattr(component, k, "")) for k in ("url", "file", "path")]
+        part = {
             "type": "image",
-            "url": _text(getattr(component, "url", ""))
-            or _text(getattr(component, "file", ""))
-            or _text(getattr(component, "path", "")),
+            "local": next((v for v in values if v.startswith(("/", "file:///"))), ""),
+            "url": next((_http_url(v) for v in values if _http_url(v)), ""),
         }
+        for value in values:
+            if value.startswith("base64://"):
+                part["_inline"] = value[9:]
+                break
+            if value.startswith("data:image/") and ";base64," in value[:100]:
+                part["_inline"] = value.partition(";base64,")[2]
+                break
+        return part
     if isinstance(component, Video):
         return {
             "type": "video",
@@ -357,8 +454,9 @@ def _chain_to_dicts(event: AstrMessageEvent) -> list[dict[str, Any]]:
             copied = dict(part)
             if copied.get("type") in {"image", "video", "record", "file"}:
                 current = _text(copied.get("url"))
+                raw_url = next(cursor, current)
                 if not current.startswith(("http://", "https://")):
-                    copied["url"] = next(cursor, current)
+                    copied["url"] = raw_url
             if copied.get("type") == "reply":
                 copied["chain"] = replace_media(copied.get("chain", []))
             output.append(copied)
@@ -395,21 +493,12 @@ def _raw_media_urls(raw: Any) -> list[str]:
     return list(dict.fromkeys(urls))
 
 
-@register(PLUGIN_NAME, "BvzRays", "在 WebUI 查看并控制各适配器群聊消息", "1.1.0")
+@register(PLUGIN_NAME, "BvzRays", "在 WebUI 查看和管理群聊、私聊消息", "1.2.0")
 class ChatConsolePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
         self.context = context
-        self.config = config or AstrBotConfig(
-            {
-                "dark_mode": True,
-                "merge_isolated_sessions": False,
-                "show_onebot_profile": True,
-                "message_poll_interval_seconds": 3,
-                "group_poll_interval_seconds": 10,
-                "send_timeout_seconds": SEND_TIMEOUT_SECONDS,
-            }
-        )
+        self.config = config if config is not None else {}
         self.max_messages = _bounded_int(
             self.config.get("max_messages", MAX_MESSAGES), MAX_MESSAGES, 500, 50000
         )
@@ -430,11 +519,18 @@ class ChatConsolePlugin(Star):
             120,
         )
         self._lock = asyncio.Lock()
+        self._persist_lock = asyncio.Lock()
+        self._image_lock = asyncio.Lock()
         self._messages: list[dict[str, Any]] = self._initialize_database()
+        self._private_count = sum(_is_private_record(m) for m in self._messages)
         self._messages_by_session: dict[str, list[dict[str, Any]]] = {}
         self._messages_by_group: dict[str, list[dict[str, Any]]] = {}
         for item in self._messages:
-            key = f"{item.get('platform_id', '')}::{item.get('session_id', '')}"
+            if _is_private_record(item):
+                item["group_id"] = ""
+                if item.get("role") == "user" and not item.get("sender_id"):
+                    item["sender_id"] = item["session_id"]
+            key = _conversation_key(item, False)
             self._messages_by_session.setdefault(key, []).append(item)
             if _is_group_record(item):
                 group_key = _group_bucket_key(
@@ -446,7 +542,9 @@ class ChatConsolePlugin(Star):
         self._group_settings: dict[str, dict[str, Any]] = self._load_group_settings()
         self._group_info_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._group_info_tasks: dict[str, asyncio.Task[dict[str, Any] | None]] = {}
-        self._group_info_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue(maxsize=32)
+        self._group_info_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue(
+            maxsize=32
+        )
         self._group_info_enqueued: set[str] = set()
         self._group_info_workers: list[asyncio.Task] = []
         self._persist_queue: asyncio.Queue[object] = asyncio.Queue(maxsize=1)
@@ -459,12 +557,25 @@ class ChatConsolePlugin(Star):
         self._send_locks: dict[str, asyncio.Lock] = {}
         self._stopping = False
         self._persistence_closing = False
+        self._blocked = set(_read_plugin_state("blocked_groups") or [])
+        self._avatar_codes = dict(_read_plugin_state("avatar_codes") or {})
+        self._actions_lock = asyncio.Lock()
+        self._register_api("manage", self.api_manage, ["POST"], "管理会话与黑名单")
+        self._register_api(
+            "cached_image", self.api_cached_image, ["GET"], "读取消息图片"
+        )
         self._register_api("adapters", self.api_adapters, ["GET"], "获取适配器列表")
         self._register_api("settings", self.api_settings, ["GET"], "获取聊天控制台设置")
-        self._register_api("ui_state", self.api_ui_state, ["GET", "POST"], "保存聊天窗口选择")
+        self._register_api(
+            "ui_state", self.api_ui_state, ["GET", "POST"], "保存聊天窗口选择"
+        )
         self._register_api("groups", self.api_groups, ["GET"], "获取群聊列表")
-        self._register_api("group_info", self.api_group_info, ["GET"], "读取 OneBot 群资料")
-        self._register_api("member_info", self.api_member_info, ["GET"], "读取 OneBot 群成员资料")
+        self._register_api(
+            "group_info", self.api_group_info, ["GET"], "读取 OneBot 群资料"
+        )
+        self._register_api(
+            "member_info", self.api_member_info, ["GET"], "读取 OneBot 群成员资料"
+        )
         self._register_api("messages", self.api_messages, ["GET"], "获取群聊消息")
         self._register_api("send", self.api_send, ["POST"], "发送群聊消息")
         self._register_api("send_media", self.api_send_media, ["POST"], "发送聊天媒体")
@@ -534,12 +645,13 @@ class ChatConsolePlugin(Star):
                             "chat_console: could not archive legacy message file: %s",
                             exc,
                         )
-        with closing(_connect_database()) as connection:
+        with closing(_connect_database()) as connection, connection:
+            _trim_history(connection, self.max_messages)
             rows = connection.execute(
                 """
                 SELECT id, created_at, platform_id, platform_name, umo, session_id,
                        message_type, group_id, role, sender_id, sender_name, avatar,
-                       group_name, group_avatar, chain_json, is_mention
+                       group_name, group_avatar, chain_json, is_mention, sender_protection
                 FROM messages
                 ORDER BY sequence DESC
                 LIMIT ?
@@ -570,6 +682,7 @@ class ChatConsolePlugin(Star):
                     "group_avatar": row["group_avatar"],
                     "chain": chain,
                     "is_mention": bool(row["is_mention"]),
+                    "sender_protection": row["sender_protection"],
                 }
             )
         return messages
@@ -607,13 +720,44 @@ class ChatConsolePlugin(Star):
         )
 
     async def _save_messages(self):
-        records = list(self._pending_database_records)
-        if not records:
-            return
-        await asyncio.to_thread(
-            _write_database_records, records, self.max_messages
-        )
-        del self._pending_database_records[: len(records)]
+        async with self._persist_lock:
+            records = list(self._pending_database_records)
+            if not records:
+                return
+            await asyncio.to_thread(_write_database_records, records, self.max_messages)
+            del self._pending_database_records[: len(records)]
+
+    async def _delete_private(self, target, through_id):
+        if not _is_private_record(target) or not through_id:
+            return error_response("请选择私聊会话", status_code=400)
+        key = _conversation_key(target, False)
+        records = self._messages_by_session.get(key, [])
+        ids = set()
+        for record in records:
+            if not _is_private_record(record):
+                return error_response("会话类型不一致", status_code=409)
+            ids.add(record["id"])
+            if record["id"] == through_id:
+                break
+        else:
+            return error_response("会话已更新，请刷新后重试", status_code=409)
+        # Serialize with in-flight batch writes; never delete messages received after the confirmation snapshot.
+        async with self._persist_lock:
+            try:
+                await asyncio.to_thread(
+                    _delete_private_records,
+                    target["platform_id"],
+                    target["session_id"],
+                    ids,
+                )
+            except sqlite3.Error:
+                return error_response("删除私聊记录失败", status_code=500)
+            for items in (self._messages, self._pending_database_records, records):
+                items[:] = [m for m in items if m["id"] not in ids]
+            self._private_count = sum(_is_private_record(m) for m in self._messages)
+            if not records and self._messages_by_session.get(key) is records:
+                self._messages_by_session.pop(key, None)
+        return json_response({"deleted": len(ids)})
 
     async def _persistence_worker(self):
         while True:
@@ -659,7 +803,8 @@ class ChatConsolePlugin(Star):
 
     async def _store_message(self, record: dict[str, Any]):
         self._messages.append(record)
-        key = f"{record.get('platform_id', '')}::{record.get('session_id', '')}"
+        self._private_count += _is_private_record(record)
+        key = _conversation_key(record, False)
         self._messages_by_session.setdefault(key, []).append(record)
         if _is_group_record(record):
             group_key = _group_bucket_key(
@@ -668,10 +813,20 @@ class ChatConsolePlugin(Star):
             )
             self._messages_by_group.setdefault(group_key, []).append(record)
         if len(self._messages) > self.max_messages:
-            removed = self._messages[: -self.max_messages]
-            del self._messages[: -self.max_messages]
+            removed = []
+            while len(self._messages) > self.max_messages:
+                index = 0
+                if self._private_count <= _private_reserve(self.max_messages):
+                    index = next(
+                        i
+                        for i, m in enumerate(self._messages)
+                        if not _is_private_record(m)
+                    )
+                evicted = self._messages.pop(index)
+                self._private_count -= _is_private_record(evicted)
+                removed.append(evicted)
             for old in removed:
-                old_key = f"{old.get('platform_id', '')}::{old.get('session_id', '')}"
+                old_key = _conversation_key(old, False)
                 session_messages = self._messages_by_session.get(old_key)
                 if session_messages:
                     session_messages.pop(0)
@@ -691,6 +846,9 @@ class ChatConsolePlugin(Star):
         self._queue_persistence()
 
     async def initialize(self):
+        logger.info(
+            "chat_console v1.2.0: private conversations, member actions and image cache loaded"
+        )
         self._persist_task = asyncio.create_task(self._persistence_worker())
         self._send_workers = [
             asyncio.create_task(self._send_worker()) for _ in range(SEND_WORKER_COUNT)
@@ -708,6 +866,7 @@ class ChatConsolePlugin(Star):
             session_key, umo, message_chain, result = job
             lock = self._send_locks.setdefault(session_key, asyncio.Lock())
             try:
+
                 async def send_in_order() -> bool:
                     async with lock:
                         return await self.context.send_message(umo, message_chain)
@@ -760,7 +919,9 @@ class ChatConsolePlugin(Star):
         for platform in self._platforms():
             try:
                 if _text(getattr(platform.meta(), "id", "")) == adapter_id:
-                    adapter_name = self._adapter_instance_name(platform, platform.meta())
+                    adapter_name = self._adapter_instance_name(
+                        platform, platform.meta()
+                    )
                     break
             except Exception:
                 continue
@@ -790,6 +951,19 @@ class ChatConsolePlugin(Star):
             return False, "发送队列已满，请稍后重试。", 429
         return await asyncio.shield(future)
 
+    async def _cache_inline_images(self, parts):
+        for part in parts:
+            inline = part.pop("_inline", "")
+            if (
+                inline
+                and part.get("type") == "image"
+                and not _cached_image(part.get("local"))
+            ):
+                cached = await self._sent_image(inline)
+                part["local"] = cached.get("local", "")
+            if part.get("type") == "reply":
+                await self._cache_inline_images(part.get("chain", []))
+
     async def _append_message(
         self,
         event: AstrMessageEvent,
@@ -801,6 +975,7 @@ class ChatConsolePlugin(Star):
     ):
         if not chain:
             return
+        await self._cache_inline_images(chain)
         session = event.session
         platform_id = event.get_platform_id()
         group = getattr(getattr(event, "message_obj", None), "group", None)
@@ -828,8 +1003,16 @@ class ChatConsolePlugin(Star):
             "chain": _sanitize_chain(chain)[0],
             "is_mention": False,
         }
+        if _is_private_record(record):
+            record["group_id"] = ""
+            if role == "user" and not record["sender_id"]:
+                record["sender_id"] = record["session_id"]
         if role == "user":
             self_id = _text(event.get_self_id())
+            if sender_id == self_id or getattr(sender, "bot", False) is True:
+                record["sender_protection"] = "bot"
+            elif event.is_admin():
+                record["sender_protection"] = "admin"
             record["is_mention"] = bool(
                 self_id
                 and any(
@@ -839,12 +1022,24 @@ class ChatConsolePlugin(Star):
             )
         await self._store_message(record)
 
-    @filter.event_message_type(filter.EventMessageType.ALL, priority=100)
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=10000)
     async def on_message(self, event: AstrMessageEvent):
+        if (
+            event.get_group_id()
+            and _group_bucket_key(event.get_platform_id(), str(event.get_group_id()))
+            in self._blocked
+        ):
+            event.stop_event()
+            return
         message_obj = getattr(event, "message_obj", None)
         sender = _raw_sender(message_obj)
-        sender_id = _text(getattr(sender, "user_id", "") or getattr(sender, "id", ""))
-        sender_id = sender_id or _text(getattr(sender, "member_openid", ""))
+        sender_id = _text(
+            event.get_sender_id()
+            or getattr(sender, "member_openid", "")
+            or getattr(sender, "user_openid", "")
+            or getattr(sender, "user_id", "")
+            or getattr(sender, "id", "")
+        )
         sender_name = _text(event.get_sender_name())
         await self._append_message(
             event,
@@ -885,11 +1080,17 @@ class ChatConsolePlugin(Star):
             "name",
         ):
             candidate = _text(config.get(field))
-            if candidate and candidate.casefold() != _text(getattr(meta, "name", "")).casefold():
+            if (
+                candidate
+                and candidate.casefold() != _text(getattr(meta, "name", "")).casefold()
+            ):
                 return candidate
-        return _text(config.get("id")) or _text(getattr(meta, "id", "")) or _text(
-            getattr(meta, "adapter_display_name", "")
-        ) or _text(getattr(meta, "name", "适配器"))
+        return (
+            _text(config.get("id"))
+            or _text(getattr(meta, "id", ""))
+            or _text(getattr(meta, "adapter_display_name", ""))
+            or _text(getattr(meta, "name", "适配器"))
+        )
 
     def _onebot_platform(self, adapter_id: str) -> Any | None:
         for platform in self._platforms():
@@ -899,11 +1100,21 @@ class ChatConsolePlugin(Star):
                     continue
                 platform_type = _text(getattr(meta, "name", "")).casefold()
                 class_name = type(platform).__name__.casefold()
-                if platform_type not in {"aiocqhttp", "onebot", "onebot11", "onebot_v11", "napcat", "snowluna"} and not any(
-                    marker in class_name for marker in ("aiocqhttp", "onebot", "napcat", "snowluna")
+                if platform_type not in {
+                    "aiocqhttp",
+                    "onebot",
+                    "onebot11",
+                    "onebot_v11",
+                    "napcat",
+                    "snowluna",
+                } and not any(
+                    marker in class_name
+                    for marker in ("aiocqhttp", "onebot", "napcat", "snowluna")
                 ):
                     return None
-                client = getattr(platform, "bot", None) or getattr(platform, "client", None)
+                client = getattr(platform, "bot", None) or getattr(
+                    platform, "client", None
+                )
                 if not callable(getattr(client, "call_action", None)):
                     getter = getattr(platform, "get_client", None)
                     client = getter() if callable(getter) else client
@@ -968,22 +1179,29 @@ class ChatConsolePlugin(Star):
             return dict(cached[1]) if cached[1] else None
         task = self._group_info_tasks.get(cache_key)
         if task is None:
+
             async def fetch() -> dict[str, Any] | None:
                 platform = self._onebot_platform(adapter_id)
                 if platform is None:
                     return None
-                client = getattr(platform, "bot", None) or getattr(platform, "client", None)
+                client = getattr(platform, "bot", None) or getattr(
+                    platform, "client", None
+                )
                 if not callable(getattr(client, "call_action", None)):
                     getter = getattr(platform, "get_client", None)
                     client = getter() if callable(getter) else client
                 call_action = getattr(client, "call_action", None)
                 if not callable(call_action):
                     return None
-                group_value: int | str = int(group_id) if group_id.isdigit() else group_id
+                group_value: int | str = (
+                    int(group_id) if group_id.isdigit() else group_id
+                )
                 params: dict[str, Any] = {"group_id": group_value}
                 if kind == "member":
                     params["user_id"] = int(user_id) if user_id.isdigit() else user_id
-                action = "get_group_info" if kind == "group" else "get_group_member_info"
+                action = (
+                    "get_group_info" if kind == "group" else "get_group_member_info"
+                )
                 try:
                     response = await asyncio.wait_for(
                         call_action(action=action, **params), timeout=6
@@ -991,8 +1209,10 @@ class ChatConsolePlugin(Star):
                 except Exception as exc:
                     logger.debug("chat_console: OneBot %s lookup failed: %s", kind, exc)
                     return None
-                if isinstance(response, dict) and "data" in response and (
-                    "status" in response or "retcode" in response
+                if (
+                    isinstance(response, dict)
+                    and "data" in response
+                    and ("status" in response or "retcode" in response)
                 ):
                     response = response.get("data")
                 if not isinstance(response, dict):
@@ -1091,6 +1311,16 @@ class ChatConsolePlugin(Star):
         return json_response({"adapters": items})
 
     async def api_groups(self):
+        try:
+            mapping = json.loads(
+                (
+                    DATA_DIR.parent / "astrbot_plugin_fullmsg_link/group_codes.json"
+                ).read_text(encoding="utf-8-sig")
+            )
+            if not isinstance(mapping, dict):
+                mapping = {}
+        except (OSError, ValueError):
+            mapping = {}
         adapter_id = _text(request.query.get("adapter_id", ""))
         groups: dict[str, dict[str, Any]] = {}
         merge_sessions = self.merge_isolated_sessions
@@ -1098,7 +1328,16 @@ class ChatConsolePlugin(Star):
         isolation_enabled = bool(
             global_config.get("platform_settings", {}).get("unique_session", False)
         )
-        source = self._messages_by_group if merge_sessions else self._messages_by_session
+        source = self._messages_by_session
+        if merge_sessions:
+            source = dict(self._messages_by_group)
+            source.update(
+                {
+                    k: v
+                    for k, v in self._messages_by_session.items()
+                    if v and _is_private_record(v[-1])
+                }
+            )
         for source_key, source_messages in source.items():
             session_messages = list(source_messages)
             if not session_messages:
@@ -1107,31 +1346,73 @@ class ChatConsolePlugin(Star):
             if adapter_id and item.get("platform_id") != adapter_id:
                 continue
             session_id = _text(item.get("session_id"))
-            if not session_id or not _is_group_record(item):
+            private = _is_private_record(item)
+            if not session_id or not (private or _is_group_record(item)):
                 continue
-            group_id = _text(item.get("group_id")) or session_id
+            group_id = "" if private else (_text(item.get("group_id")) or session_id)
             key = source_key
             settings = self._group_settings.get(key, {})
             hidden_at = float(settings.get("hidden_at", 0) or 0)
             if hidden_at and float(item.get("created_at", 0) or 0) <= hidden_at:
                 continue
-            last_read = float(
-                settings.get("last_read", 0) or 0
-            )
+            last_read = float(settings.get("last_read", 0) or 0)
             group_name = next(
-                (_text(message.get("group_name")) for message in reversed(session_messages) if _text(message.get("group_name"))),
+                (
+                    _text(message.get("group_name"))
+                    for message in reversed(session_messages)
+                    if _text(message.get("group_name"))
+                ),
                 "",
             )
             group_avatar = next(
-                (_http_url(message.get("group_avatar")) for message in reversed(session_messages) if _http_url(message.get("group_avatar"))),
+                (
+                    _http_url(message.get("group_avatar"))
+                    for message in reversed(session_messages)
+                    if _http_url(message.get("group_avatar"))
+                ),
                 "",
             )
             group_info_key = f"group::{_text(item.get('platform_id'))}::{group_id}::"
             cached_info = self._group_info_cache.get(group_info_key)
             if cached_info and cached_info[0] > time.monotonic():
                 group_name = _text(cached_info[1].get("group_name")) or group_name
-                group_avatar = _http_url(cached_info[1].get("group_avatar")) or group_avatar
+                group_avatar = (
+                    _http_url(cached_info[1].get("group_avatar")) or group_avatar
+                )
+            peer = next(
+                (m for m in reversed(session_messages) if m.get("role") == "user"), {}
+            )
+            peer_id = (_text(peer.get("sender_id")) or session_id) if private else ""
+            if private:
+                group_name = _text(peer.get("sender_name")) or peer_id
+                group_avatar = _http_url(peer.get("avatar")) or _avatar_for_sender(
+                    peer_id
+                )
+            aid = item["platform_id"]
+            onebot = self._onebot_platform(aid)
+            official = item.get("platform_name") in (
+                "qq_official",
+                "qq_official_webhook",
+            )
+            override = self._avatar_codes.get(_group_bucket_key(aid, group_id), "")
+            code = (
+                group_id
+                if onebot
+                else (override or str(mapping.get(group_id, "")))
+                if official
+                else ""
+            )
+            if not private and not group_avatar and re.fullmatch(r"[0-9]{5,12}", code):
+                group_avatar = f"https://p.qlogo.cn/gh/{code}/{code}/100"
             groups[key] = {
+                "avatar_configurable": official and not private,
+                "avatar_code": override if official and not private else "",
+                "can_leave": bool(onebot and not private and group_id.isdecimal()),
+                "blocked": not private
+                and _group_bucket_key(aid, group_id) in self._blocked,
+                "private": private,
+                "peer_id": peer_id,
+                "message_type": "FriendMessage" if private else "GroupMessage",
                 "key": key,
                 "adapter_id": item.get("platform_id", ""),
                 "adapter_name": item.get("platform_name", ""),
@@ -1147,21 +1428,20 @@ class ChatConsolePlugin(Star):
                     }
                 ),
                 "last_message_at": item.get("created_at", 0),
+                "last_message_id": item.get("id", ""),
                 "last_preview": self._preview(item.get("chain", [])),
                 "pinned": key in self._pinned_groups,
                 "can_send": self._can_send(item.get("platform_id", "")),
                 "active_reply_enabled": self._active_reply_enabled(item.get("umo", "")),
-                "group_id_kind": "group_openid",
-                "session_isolated": any(
+                "group_id_kind": "user_openid" if private else "group_openid",
+                "session_isolated": not private
+                and any(
                     _text(message.get("session_id")) != group_id
                     for message in session_messages
                 ),
                 "isolation_notice": isolation_enabled,
                 "merge_enabled": merge_sessions,
-                "profile_supported": bool(
-                    self.config.get("show_onebot_profile", True)
-                    and self._onebot_platform(_text(item.get("platform_id")))
-                ),
+                "profile_supported": True,
                 "remark": _text(settings.get("remark")),
                 "unread": sum(
                     message.get("role") == "user"
@@ -1196,14 +1476,19 @@ class ChatConsolePlugin(Star):
             }
         if self.show_onebot_profile:
             for group in groups.values():
-                if group.get("profile_supported") and not group.get("group_name"):
+                if (
+                    not group["private"]
+                    and self._onebot_platform(group["adapter_id"])
+                    and not group.get("group_name")
+                ):
                     self._schedule_group_info(group["adapter_id"], group["group_id"])
         return json_response(
             {
+                "blocked_groups": sorted(self._blocked),
                 "groups": sorted(
                     groups.values(),
                     key=lambda x: (not x["pinned"], -float(x["last_message_at"] or 0)),
-                )
+                ),
             }
         )
 
@@ -1219,18 +1504,36 @@ class ChatConsolePlugin(Star):
         return False
 
     def _find_send_target(
-        self, adapter_id: str, session_id: str, group_id: str = ""
+        self,
+        adapter_id: str,
+        session_id: str,
+        group_id: str = "",
+        message_type: str = "GroupMessage",
     ) -> dict[str, Any] | None:
-        if self.merge_isolated_sessions and group_id:
-            records = self._messages_by_group.get(
-                _group_bucket_key(adapter_id, group_id), []
-            )
-            if records:
-                return records[-1]
-        records = self._messages_by_session.get(
-            f"{adapter_id}::{session_id}", []
+        if message_type not in ("FriendMessage", "GroupMessage"):
+            return None
+        private = message_type == "FriendMessage"
+        key = (
+            f"{adapter_id}::private::{session_id}"
+            if private
+            else f"{adapter_id}::{session_id}"
         )
-        return records[-1] if records else None
+        records = self._messages_by_session.get(key, [])
+        if not records:
+            return None
+        last = records[-1]
+        if (
+            last.get("platform_id") != adapter_id
+            or last.get("session_id") != session_id
+        ):
+            return None
+        if private:
+            return last if _is_private_record(last) and not group_id else None
+        if not _is_group_record(last) or (
+            group_id and (last.get("group_id") or session_id) != group_id
+        ):
+            return None
+        return last
 
     def _active_reply_enabled(self, umo: str) -> bool | None:
         """Read the active-reply flag bound to one unified message origin.
@@ -1359,9 +1662,7 @@ class ChatConsolePlugin(Star):
     async def api_ui_state(self):
         if request.method == "GET":
             try:
-                client_id = uuid.UUID(
-                    _text(request.query.get("client_id", ""))
-                ).hex
+                client_id = uuid.UUID(_text(request.query.get("client_id", ""))).hex
             except (ValueError, AttributeError):
                 return error_response("client_id 无效。", status_code=400)
             state_key = f"ui_state:{client_id}"
@@ -1403,23 +1704,231 @@ class ChatConsolePlugin(Star):
             return error_response("OneBot 资料查询已关闭。", status_code=403)
         info = await self._onebot_action("group", adapter_id, group_id)
         if not info:
-            return error_response("当前适配器不支持 OneBot 群资料查询。", status_code=404)
+            return error_response(
+                "当前适配器不支持 OneBot 群资料查询。", status_code=404
+            )
         return json_response(info)
 
+    def _platform(self, aid):
+        return next((p for p in self._platforms() if p.meta().id == aid), None)
+
+    def _member(self, target, uid):
+        if (
+            not target
+            or not re.fullmatch("[a-zA-Z0-9_-]{1,128}", uid)
+            or uid.lower() == "all"
+        ):
+            return None
+        key = _conversation_key(target, self.merge_isolated_sessions)
+        return next(
+            (
+                m
+                for m in reversed(self._messages)
+                if m.get("role") == "user"
+                and m.get("sender_id") == uid
+                and m.get("group_id") == target.get("group_id")
+                and _conversation_key(m, self.merge_isolated_sessions) == key
+            ),
+            None,
+        )
+
     async def api_member_info(self):
-        adapter_id = _text(request.query.get("adapter_id", ""))
-        group_id = _text(request.query.get("group_id", ""))
-        user_id = _text(request.query.get("user_id", ""))
-        if not adapter_id or not group_id or not user_id:
-            return error_response(
-                "adapter_id、group_id 和 user_id 不能为空。", status_code=400
+        q = request.query
+        aid, sid, gid, uid = (
+            _text(q.get(k)) for k in ("adapter_id", "session_id", "group_id", "user_id")
+        )
+        target = self._find_send_target(
+            aid, sid, gid, q.get("message_type", "GroupMessage")
+        )
+        member = self._member(target, uid)
+        if not member:
+            return error_response("未找到会话成员", status_code=404)
+        result = {
+            "user_id": uid,
+            "nickname": member.get("sender_name"),
+            "avatar": member.get("avatar"),
+            "last_sent_time": member["created_at"],
+            "source": "聊天记录",
+        }
+        platform = self._platform(aid)
+        if self._onebot_platform(aid) and gid and self.show_onebot_profile:
+            data = await self._onebot_action("member", aid, gid, uid)
+            if data:
+                result.update(data, source="OneBot")
+        elif platform and platform.meta().name in (
+            "qq_official",
+            "qq_official_webhook",
+        ):
+            result["openid"] = uid
+            key = f"qq-member::{aid}::{gid}::{uid}"
+            expires, data = self._group_info_cache.get(key, (0, {}))
+            if expires < time.monotonic():
+                try:
+                    from botpy.http import Route
+
+                    class QQRoute(Route):
+                        DOMAIN = "api.bot.qq.com"
+                        SANDBOX_DOMAIN = "sandbox.api.bot.qq.com"
+
+                    path = (
+                        f"/v2/groups/{quote(gid, safe='')}/members/{uid}"
+                        if gid
+                        else f"/v2/users/{uid}/info"
+                    )
+                    http = platform.client.api._http
+                    data = await asyncio.wait_for(http.request(QQRoute("GET", path)), 6)
+                    # botpy returns text for application/json with a charset parameter.
+                    if isinstance(data, str):
+                        data = json.loads(data)
+                    if not isinstance(data, dict) or data.get("code") not in (
+                        None,
+                        0,
+                        "0",
+                    ):
+                        data = {}
+                except Exception as exc:
+                    logger.debug("QQ profile unavailable: %s", type(exc).__name__)
+                    data = {}
+                ttl = (
+                    GROUP_INFO_CACHE_SECONDS if data else GROUP_INFO_ERROR_CACHE_SECONDS
+                )
+                self._group_info_cache[key] = (time.monotonic() + ttl, data)
+            if data:
+                result.update(
+                    source="QQ 开放平台",
+                    nickname=data.get("username") or result["nickname"],
+                    avatar=_http_url(data.get("avatar")) or result["avatar"],
+                    role=data.get("member_role"),
+                )
+                for k in (
+                    "joined_at",
+                    "union_openid",
+                    "bot",
+                    "allow_proactive_msg",
+                    "member_openid",
+                    "user_openid",
+                ):
+                    if k in data:
+                        result[k] = data[k]
+        return json_response(result)
+
+    async def api_manage(self):
+        q = await request.json(default={})
+        if not isinstance(q, dict):
+            return error_response("请求参数错误", status_code=400)
+        aid, sid, gid, uid, action = (
+            _text(q.get(k))
+            for k in ("adapter_id", "session_id", "group_id", "user_id", "action")
+        )
+        async with self._actions_lock:
+            key = _group_bucket_key(aid, gid)
+            target = self._find_send_target(
+                aid, sid, gid, q.get("message_type", "GroupMessage")
             )
-        if not self.show_onebot_profile:
-            return error_response("OneBot 资料查询已关闭。", status_code=403)
-        info = await self._onebot_action("member", adapter_id, group_id, user_id)
-        if not info:
-            return error_response("当前适配器不支持 OneBot 成员资料查询。", status_code=404)
-        return json_response(info)
+            if action == "unblock_group" and key in self._blocked:
+                return self._set_block(key, False)
+            if not target:
+                return error_response("会话不存在", status_code=404)
+            if action == "delete_private":
+                return await self._delete_private(target, _text(q.get("through_id")))
+            if action == "block_user":
+                member = self._member(target, uid)
+                minutes = q.get("minutes")
+                if (
+                    not member
+                    or type(minutes) is not int
+                    or not 0 <= minutes <= 52560000
+                ):
+                    return error_response("用户或时长无效", status_code=400)
+                admins = {
+                    str(i) for i in self.context.get_config().get("admins_id", [])
+                }
+                scoped_config = self.context.get_config(target.get("umo"))
+                admins.update(str(i) for i in scoped_config.get("admins_id", []))
+                if uid in admins or member.get("sender_protection"):
+                    return error_response("不能拉黑管理员或机器人", status_code=403)
+                meta = self.context.get_registered_star(
+                    "astrbot_plugin_blacklist_tools"
+                )
+                db = getattr(getattr(meta, "star_cls", None), "db", None)
+                if not db or not meta.activated:
+                    return error_response("黑名单插件未启用", status_code=503)
+                now = datetime.now()
+                until = (
+                    (now + timedelta(minutes=minutes)).isoformat() if minutes else None
+                )
+                if await db.is_user_blacklisted(uid):
+                    return error_response("该用户已经在黑名单中", status_code=409)
+                if not await db.add_user(uid, now.isoformat(), until, "聊天控制台"):
+                    return error_response("写入黑名单失败", status_code=500)
+                return json_response({"blocked": True, "until": until})
+            if not gid or not _is_group_record(target):
+                return error_response("请选择群聊", status_code=400)
+            if action == "avatar_code":
+                if target.get("platform_name") not in (
+                    "qq_official",
+                    "qq_official_webhook",
+                ):
+                    return error_response("仅支持 QQ 官方群聊", status_code=400)
+                code = _text(q.get("code"))
+                if code and not re.fullmatch("[1-9][0-9]{4,11}", code):
+                    return error_response("群号应为 5 至 12 位数字", status_code=400)
+                updated = self._avatar_codes.copy()
+                if code:
+                    updated[key] = code
+                else:
+                    updated.pop(key, None)
+                await asyncio.to_thread(_write_plugin_state, "avatar_codes", updated)
+                self._avatar_codes = updated
+                return json_response({"saved": True})
+            if action == "block_group":
+                return self._set_block(key, True)
+            platform = self._onebot_platform(aid)
+            if (
+                action not in ("leave", "leave_block")
+                or not platform
+                or not gid.isdecimal()
+            ):
+                return error_response(
+                    "此适配器不支持主动退群，未退出也未拉黑", status_code=400
+                )
+            try:
+                client = getattr(platform, "bot", None) or getattr(
+                    platform, "client", None
+                )
+                if not callable(getattr(client, "call_action", None)):
+                    client = platform.get_client()
+                response = await asyncio.wait_for(
+                    client.call_action(
+                        action="set_group_leave", group_id=int(gid), is_dismiss=False
+                    ),
+                    10,
+                )
+                if (
+                    response is False
+                    or isinstance(response, dict)
+                    and (
+                        response.get("retcode", 0) != 0
+                        or response.get("status", "ok") != "ok"
+                    )
+                ):
+                    raise RuntimeError("exit rejected")
+            except Exception:
+                return error_response("退群结果未确认，未添加群黑名单", status_code=502)
+            if action == "leave_block":
+                return self._set_block(key, True, left=True)
+            return json_response({"left": True})
+
+    def _set_block(self, key, enabled, left=False):
+        updated = self._blocked | {key} if enabled else self._blocked - {key}
+        try:
+            _write_plugin_state("blocked_groups", sorted(updated))
+        except sqlite3.Error:
+            return error_response(
+                ("已退群，" if left else "") + "群黑名单保存失败", status_code=500
+            )
+        self._blocked = updated
+        return json_response({"blocked": enabled, "left": left})
 
     async def api_messages(self):
         adapter_id = _text(request.query.get("adapter_id", ""))
@@ -1431,7 +1940,14 @@ class ChatConsolePlugin(Star):
             limit = max(1, min(int(request.query.get("limit", 200)), 500))
         except (TypeError, ValueError):
             limit = 200
-        if self.merge_isolated_sessions and adapter_id and group_id:
+        private = request.query.get("message_type") == "FriendMessage"
+        if private and adapter_id and session_id and not group_id:
+            messages = self._messages_by_session.get(
+                f"{adapter_id}::private::{session_id}", []
+            )
+        elif private:
+            return error_response("私聊会话参数无效。", status_code=400)
+        elif self.merge_isolated_sessions and adapter_id and group_id:
             messages = self._messages_by_group.get(
                 _group_bucket_key(adapter_id, group_id), []
             )
@@ -1484,10 +2000,9 @@ class ChatConsolePlugin(Star):
         output = []
         for item in page:
             copied = dict(item)
+            copied.pop("sender_protection", None)
             copied["chain"] = self._decorate_chain(item.get("chain", []), names)
-            for part in copied["chain"]:
-                if part.get("type") in {"image", "video", "record", "file"}:
-                    part["url"] = self._browser_media_url(_text(part.get("url")))
+            self._decorate_media(copied["chain"], item["id"])
             output.append(copied)
         return json_response(
             {
@@ -1496,6 +2011,44 @@ class ChatConsolePlugin(Star):
                 "last_id": output[-1].get("id", "") if output else after_id,
             }
         )
+
+    def _decorate_media(self, chain, mid, prefix=""):
+        for i, part in enumerate(chain):
+            idx = prefix + str(i)
+            if part.get("type") == "image":
+                local = part.pop("local", "") or part.get("url")
+                if _cached_image(local):
+                    part["cache"] = {"id": mid, "index": idx}
+                part["url"] = _http_url(part.get("url"))
+            elif part.get("type") == "reply":
+                self._decorate_media(part["chain"], mid, idx + ".")
+            elif part.get("type") in {"video", "record", "file"}:
+                part["url"] = self._browser_media_url(_text(part.get("url")))
+
+    async def api_cached_image(self):
+        mid = request.query.get("id")
+        part = next((m for m in reversed(self._messages) if m["id"] == mid), {})
+        try:
+            for idx in request.query.get("index", "").split("."):
+                part = part["chain"][int(idx)]
+            path = (
+                _cached_image(part.get("local") or part.get("url"))
+                if part["type"] == "image"
+                else None
+            )
+            if path:
+                raw = await asyncio.to_thread(path.read_bytes)
+                kind = _image_type(raw)
+                if kind:
+                    return json_response(
+                        {
+                            "src": f"data:image/{kind};base64,"
+                            + base64.b64encode(raw).decode()
+                        }
+                    )
+        except (OSError, KeyError, IndexError, TypeError, ValueError):
+            pass
+        return error_response("未找到图片缓存", status_code=404)
 
     async def api_media(self):
         raw_path = unquote(_text(request.query.get("path", "")))
@@ -1506,6 +2059,34 @@ class ChatConsolePlugin(Star):
         ):
             return error_response("媒体不存在或路径不允许访问。", status_code=404)
         return file_response(target)
+
+    def _send_issue(self, target):
+        aid = target["platform_id"]
+        gid = target.get("group_id")
+        platform = self._platform(aid)
+        if gid and _group_bucket_key(aid, gid) in self._blocked:
+            return "该群已在本地屏蔽"
+        if gid and platform and platform.meta().name == "qq_official":
+            scene = getattr(platform, "_session_scene", {}).get(gid)
+            if not scene or not (
+                getattr(platform, "_session_last_message_id", {}).get(gid)
+                or scene == "group"
+                and getattr(platform, "_allow_group_proactive_send", False)
+            ):
+                return "缺少 QQ 群发送上下文，请等待该群新消息后再试"
+        return ""
+
+    async def _sent_image(self, data):
+        try:
+            async with self._image_lock:
+                return {
+                    "type": "image",
+                    "url": "",
+                    "local": await asyncio.to_thread(_save_image, data),
+                }
+        except (OSError, ValueError):
+            logger.warning("控制台发送的图片缓存失败")
+            return {"type": "image", "url": ""}
 
     async def api_send_media(self):
         payload = await request.json(default={})
@@ -1527,11 +2108,18 @@ class ChatConsolePlugin(Star):
             return error_response("图片数据不是有效的 Base64。", status_code=400)
         if decoded_size > 12 * 1024 * 1024:
             return error_response("图片不能超过 12 MB。", status_code=413)
-        target = self._find_send_target(adapter_id, session_id, group_id)
+        target = self._find_send_target(
+            adapter_id,
+            session_id,
+            group_id,
+            payload.get("message_type", "GroupMessage"),
+        )
         if not target:
             return error_response("未找到该群聊会话。", status_code=404)
         if not self._can_send(adapter_id):
             return error_response("当前适配器不支持主动发言。", status_code=403)
+        if issue := self._send_issue(target):
+            return error_response(issue, status_code=409)
         sent, error, status = await self._queue_send(
             f"{adapter_id}::{target.get('group_id') or session_id}",
             _text(target.get("umo")),
@@ -1555,7 +2143,7 @@ class ChatConsolePlugin(Star):
                 "sender_id": "",
                 "sender_name": "机器人",
                 "avatar": "",
-                "chain": [{"type": "image", "url": "", "label": "控制台发送的图片"}],
+                "chain": [await self._sent_image(image_data)],
             }
         )
         return json_response({"sent": True})
@@ -1569,19 +2157,36 @@ class ChatConsolePlugin(Star):
         group_id = _text(payload.get("group_id"))
         content = _text(payload.get("content"))
         image_data = _text(payload.get("image_data"))
-        if not adapter_id or not session_id or (not content and not image_data):
+        mention = _text(payload.get("mention"))
+        if (
+            not adapter_id
+            or not session_id
+            or (not content and not image_data and not mention)
+        ):
             return error_response(
                 "adapter_id、session_id 和 content 或 image_data 不能为空。",
                 status_code=400,
             )
-        target = self._find_send_target(adapter_id, session_id, group_id)
+        target = self._find_send_target(
+            adapter_id,
+            session_id,
+            group_id,
+            payload.get("message_type", "GroupMessage"),
+        )
         if not target:
             return error_response(
                 "未找到该适配器的群聊会话，请先让机器人收到该群消息。", status_code=404
             )
         if not self._can_send(adapter_id):
             return error_response("当前适配器不支持主动发言。", status_code=403)
+        if issue := self._send_issue(target):
+            return error_response(issue, status_code=409)
         outgoing = []
+        if mention:
+            member = self._member(target, mention)
+            if not member or not group_id or _is_private_record(target):
+                return error_response("无效的群成员", status_code=400)
+            outgoing.append(At(qq=mention, name=member.get("sender_name") or mention))
         if image_data:
             if image_data.startswith("data:") and ";base64," in image_data:
                 image_data = image_data.split(";base64,", 1)[1]
@@ -1595,10 +2200,13 @@ class ChatConsolePlugin(Star):
         if content:
             outgoing.append(Plain(content))
         umo = _text(target.get("umo"))
+        chain = MessageChain(outgoing)
+        if mention:
+            chain.use_markdown_ = True
         sent, error, status = await self._queue_send(
-            f"{adapter_id}::{target.get('group_id') or session_id}",
+            _conversation_key(target, True),
             umo,
-            MessageChain(outgoing),
+            chain,
         )
         if not sent:
             return error_response(error, status_code=status)
@@ -1618,11 +2226,8 @@ class ChatConsolePlugin(Star):
                 "sender_id": "",
                 "sender_name": "机器人",
                 "avatar": "",
-                "chain": (
-                    [{"type": "image", "url": "", "label": "控制台发送的图片"}]
-                    if image_data
-                    else []
-                )
+                "chain": ([_component_to_dict(outgoing[0])] if mention else [])
+                + ([await self._sent_image(image_data)] if image_data else [])
                 + ([{"type": "text", "text": content}] if content else []),
             }
         )
